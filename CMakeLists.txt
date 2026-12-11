@@ -23,7 +23,7 @@ endif ()
 
 option(BUMP_WERROR   "Treat warnings as errors"                         OFF)
 option(BUMP_LTO      "Link-time optimization (Release/MinSizeRel only)" OFF)
-option(BUMP_NATIVE   "Compile with -march=native (not portable)"        OFF)
+option(BUMP_NATIVE   "Compile with -march=native"                       ON)
 option(BUMP_COVERAGE "Instrument for gcov/llvm-cov coverage"            OFF)
 
 set(CMAKE_CXX_FLAGS_DEBUG          "-O0 -g3 -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS")
@@ -153,3 +153,5 @@ endif ()
 
 message(STATUS "bumpalloc: profile=${CMAKE_BUILD_TYPE}${CMAKE_CONFIGURATION_TYPES} sanitize=${BUMP_SANITIZE} "
         "lto=${BUMP_LTO} native=${BUMP_NATIVE} coverage=${BUMP_COVERAGE} werror=${BUMP_WERROR}")
+
+add_subdirectory(bench)

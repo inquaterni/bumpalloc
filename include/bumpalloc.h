@@ -188,11 +188,117 @@ namespace bump {
 
         static constexpr std::size_t chunk_alignment = 16;
         static constexpr std::size_t default_chunk_size = 64 * 1024;
+        static constexpr std::size_t default_max_chunk_size = 64 * 1024 * 1024;
+        static constexpr std::size_t min_chunk_size = 4 * chunk_type::header_size;
         static constexpr std::size_t max_request = std::numeric_limits<word>::max() / 2;
+        static constexpr std::size_t default_local_buffer_size = 512;
 
-        explicit constexpr bump_allocator_base(std::size_t chunk_size = default_chunk_size,
-                                     const flags chunk_flags = flags::RETURN | flags::PRIVATE)
-            : m_chunk_size{std::max(chunk_size, 4 * chunk_type::header_size)},
+        class local_allocator {
+        public:
+            local_allocator(const local_allocator&) = delete;
+            local_allocator& operator=(const local_allocator&) = delete;
+            local_allocator(local_allocator&&) = delete;
+            local_allocator& operator=(local_allocator&&) = delete;
+
+            [[nodiscard]]
+            constexpr result<void*> allocate(std::size_t size, const std::size_t align = alignof(std::max_align_t)) {
+                if (!std::has_single_bit(align)) {
+                    return std::unexpected{error::bad_alignment};
+                }
+
+                if (size == 0) size = 1;
+                if (size > max_request) return std::unexpected{error::bad_size};
+                if (align > chunk_alignment || size > m_buffer_size) {
+                    return m_owner->allocate(size, align);
+                }
+
+                if (void* p = try_local(size, align)) return p;
+
+                auto region = m_owner->reserve_local(m_buffer_size, size);
+                if (!region) return std::unexpected{region.error()};
+
+                m_begin = region->first;
+                m_cur = m_begin;
+                m_end = m_begin + region->second;
+
+                if (void* p = try_local(size, align)) return p;
+                return std::unexpected{error::out_of_memory};
+            }
+
+            template <typename U>
+            [[nodiscard]]
+            constexpr result<U*> allocate_as(const std::size_t n = 1) {
+                if (n > max_request / sizeof(U)) return std::unexpected{error::bad_size};
+                auto p = allocate(n * sizeof(U), alignof(U));
+                if (!p) return std::unexpected{p.error()};
+                return static_cast<U*>(*p);
+            }
+
+            template <typename U, typename... Args>
+            [[nodiscard]]
+            constexpr result<U*> create(Args&&... args) {
+                auto p = allocate(sizeof(U), alignof(U));
+                if (!p) return std::unexpected{p.error()};
+                return new (*p) U(std::forward<Args>(args)...);
+            }
+
+            constexpr void deallocate(void* p, std::size_t size) {
+                if (p == nullptr) return;
+                if (size == 0) size = 1;
+
+                if (has(m_owner->m_chunk_flags, flags::PRIVATE)) {
+                    detail::secure_zero(p, size);
+                }
+
+                if (m_begin == nullptr) return;
+                const auto addr = reinterpret_cast<std::uintptr_t>(p);
+                const auto begin = reinterpret_cast<std::uintptr_t>(m_begin);
+                const auto end = reinterpret_cast<std::uintptr_t>(m_end);
+                if (const auto cur = reinterpret_cast<std::uintptr_t>(m_cur); addr >= begin && addr < end && size <= end - addr && addr + size == cur) {
+                    m_cur = static_cast<std::byte*>(p);
+                }
+            }
+
+            [[nodiscard]]
+            constexpr std::size_t buffer_size() const noexcept { return m_buffer_size; }
+
+        private:
+            friend class bump_allocator_base;
+
+            explicit constexpr local_allocator(bump_allocator_base& owner, const std::size_t buffer_size)
+                : m_owner{&owner}, m_buffer_size{std::min(std::max<std::size_t>(buffer_size, 1),
+                owner.m_chunk_size - chunk_type::header_size)} {}
+
+            constexpr void* try_local(const std::size_t size, const std::size_t align) {
+                if (m_cur == nullptr) return nullptr;
+
+                const auto addr = reinterpret_cast<std::uintptr_t>(m_cur);
+                const auto aligned = (addr + (align - 1)) & ~(static_cast<std::uintptr_t>(align) - 1);
+                if (const auto end = reinterpret_cast<std::uintptr_t>(m_end); aligned > end || size > end - aligned) return nullptr;
+
+                auto* p = reinterpret_cast<std::byte*>(aligned);
+                m_cur = p + size;
+                return p;
+            }
+
+            bump_allocator_base* m_owner;
+            const std::size_t m_buffer_size;
+            std::byte* m_begin = nullptr;
+            std::byte* m_cur = nullptr;
+            std::byte* m_end = nullptr;
+        };
+
+        [[nodiscard]]
+        constexpr local_allocator make_local(const std::size_t buffer_size = default_local_buffer_size) {
+            return local_allocator{*this, buffer_size};
+        }
+
+        explicit constexpr bump_allocator_base(const std::size_t chunk_size = default_chunk_size,
+                                     const flags chunk_flags = flags::RETURN | flags::PRIVATE,
+                                     const std::size_t max_chunk_size = default_max_chunk_size)
+            : m_chunk_size{clamp_chunk(chunk_size)},
+              m_max_chunk_size{std::max(m_chunk_size, clamp_chunk(max_chunk_size))},
+              m_next_size{m_chunk_size},
               m_chunk_flags{chunk_flags} {}
 
         consteval bump_allocator_base(const bump_allocator_base&) = delete;
@@ -230,9 +336,19 @@ namespace bump {
             chunk_type* head = m_head.load(std::memory_order_acquire);
             if (head != nullptr) {
                 if (void* p = try_bump(head, size, align)) return p;
+                for (chunk_type* c = head->next().load(std::memory_order_relaxed);
+                     c != nullptr;
+                     c = c->next().load(std::memory_order_relaxed)) {
+                    if (void* p = try_bump(c, size, align)) return p;
+                }
             }
-            auto fresh = new_chunk(m_chunk_size, m_chunk_flags);
+
+            const std::size_t sz = m_next_size.load(std::memory_order_relaxed);
+            auto fresh = new_chunk(sz, m_chunk_flags);
             if (!fresh) return std::unexpected{fresh.error()};
+
+            m_next_size.store(std::min(sz * 2, m_max_chunk_size), std::memory_order_relaxed);
+
             void* p = try_bump(*fresh, size, align);
             (*fresh)->next().store(head, std::memory_order_relaxed);
             m_head.store(*fresh, std::memory_order_release);
@@ -301,8 +417,8 @@ namespace bump {
             return {};
         }
 
-        // NOT thread-safe: no concurrent allocate()/deallocate().
-        // Invalidates every pointer handed out so far.
+        // NOT thread-safe: no concurrent allocate()/deallocate(), and no active
+        // local_allocator handles. Invalidates every pointer handed out so far.
         constexpr void reset() {
             chunk_type* kept = drain(m_head.exchange(nullptr, std::memory_order_acquire),
                                      m_large.exchange(nullptr, std::memory_order_acquire), true);
@@ -313,11 +429,113 @@ namespace bump {
         std::atomic<chunk_type*> m_head{nullptr};
         std::atomic<chunk_type*> m_large{nullptr};
         const std::size_t m_chunk_size;
+        const std::size_t m_max_chunk_size;
+        std::atomic<std::size_t> m_next_size;
         const flags m_chunk_flags;
         detail::spin_lock m_grow_lock;
 
+        static constexpr std::size_t clamp_chunk(const std::size_t n) {
+            return std::clamp(n, min_chunk_size, max_request);
+        }
+
+        static constexpr word chunk_flag_mask = static_cast<word>(
+            to_underlying(flags::RETURN) |
+            to_underlying(flags::KEEP) |
+            to_underlying(flags::PRIVATE)
+        );
+        static constexpr unsigned chunk_pad_shift = std::bit_width(chunk_flag_mask);
+        static constexpr word chunk_pad_mask =
+            static_cast<word>(chunk_alignment - 1) << chunk_pad_shift;
+
+        static constexpr word pack_chunk_flags(const flags f, const std::size_t pad = 0) {
+            return (static_cast<word>(to_underlying(f)) & chunk_flag_mask) |
+                   (static_cast<word>(pad) << chunk_pad_shift);
+        }
+
         static constexpr flags chunk_flags_of(chunk_type* c) {
-            return static_cast<flags>(c->free_flags().load(std::memory_order_relaxed));
+            return static_cast<flags>(
+                c->free_flags().load(std::memory_order_relaxed) & chunk_flag_mask
+            );
+        }
+
+        static constexpr std::size_t chunk_pad_of(chunk_type* c) {
+            return static_cast<std::size_t>(
+                (c->free_flags().load(std::memory_order_relaxed) & chunk_pad_mask)
+                >> chunk_pad_shift
+            );
+        }
+
+        static constexpr bool try_reserve_local(chunk_type* c,
+                                                const std::size_t preferred,
+                                                const std::size_t minimum,
+                                                std::byte*& out,
+                                                std::size_t& out_size) {
+            constexpr std::size_t mask = chunk_alignment - 1;
+            const std::size_t cap = c->capacity().load(std::memory_order_relaxed);
+            auto used = c->used();
+            std::size_t cur = used.load(std::memory_order_relaxed);
+
+            while (true) {
+                if (cur > cap) return false;
+                const std::size_t pad = (chunk_alignment - (cur & mask)) & mask;
+                if (pad > cap - cur) return false;
+
+                const std::size_t start = cur + pad;
+                const std::size_t available = cap - start;
+                if (available < minimum) return false;
+
+                const std::size_t amount = std::min(preferred, available);
+                const word next = static_cast<word>(start + amount);
+                word expected = static_cast<word>(cur);
+                if (used.compare_exchange_weak(expected, next, std::memory_order_relaxed)) {
+                    out = c->data() + start;
+                    out_size = amount;
+                    return true;
+                }
+                cur = expected;
+            }
+        }
+
+        constexpr result<std::pair<std::byte*, std::size_t>> reserve_local(const std::size_t preferred,
+                                                                 const std::size_t minimum) {
+            std::byte* begin = nullptr;
+            std::size_t amount = 0;
+
+            if (chunk_type* head = m_head.load(std::memory_order_acquire)) {
+                if (try_reserve_local(head, preferred, minimum, begin, amount)) {
+                    return std::pair{begin, amount};
+                }
+            }
+
+            detail::guard g{m_grow_lock};
+            chunk_type* head = m_head.load(std::memory_order_acquire);
+            if (head != nullptr) {
+                if (try_reserve_local(head, preferred, minimum, begin, amount)) {
+                    return std::pair{begin, amount};
+                }
+
+                for (chunk_type* c = head->next().load(std::memory_order_relaxed);
+                     c != nullptr;
+                     c = c->next().load(std::memory_order_relaxed)) {
+                    if (try_reserve_local(c, preferred, minimum, begin, amount)) {
+                        return std::pair{begin, amount};
+                    }
+                }
+            }
+
+            const std::size_t sz = m_next_size.load(std::memory_order_relaxed);
+            auto fresh = new_chunk(sz, m_chunk_flags);
+            if (!fresh) return std::unexpected{fresh.error()};
+
+            if (!try_reserve_local(*fresh, preferred, minimum, begin, amount)) {
+                release(*fresh);
+                return std::unexpected{error::out_of_memory};
+            }
+
+            m_next_size.store(std::min(sz * 2, m_max_chunk_size), std::memory_order_relaxed);
+            (*fresh)->next().store(head, std::memory_order_relaxed);
+            m_head.store(*fresh, std::memory_order_release);
+            return std::pair{begin, amount};
         }
 
         static constexpr void* try_bump(chunk_type* c, const std::size_t size, const std::size_t align) {
@@ -358,27 +576,35 @@ namespace bump {
                 return std::unexpected{error::bad_size};
             }
             const std::size_t len16 = (len + mask) & ~mask;
-            while (true) {
+            const std::size_t extent = len16 + mask;
 
-                void* r;
-                std::size_t pad;
-                {
-                    detail::guard g{detail::g_brk_lock};
-                    const auto cur = reinterpret_cast<std::uintptr_t>(sbrk(0));
-                    pad = ((cur + mask) & ~static_cast<std::uintptr_t>(mask)) - cur;
-                    r = sbrk(static_cast<std::intptr_t>(pad + len16));
-                }
-                if (r == reinterpret_cast<void*>(-1)) return std::unexpected{error::out_of_memory};
-
-                const auto raw = reinterpret_cast<std::uintptr_t>(r);
-                const auto aligned = (raw + mask) & ~static_cast<std::uintptr_t>(mask);
-                const auto end = raw + pad + len16;
-                if (aligned + len > end) continue;
-                chunk_type* c = chunk_type::fill(reinterpret_cast<void*>(aligned), end - aligned);
-                c->free_flags().store(static_cast<word>(to_underlying(f)), std::memory_order_relaxed);
-                return c;
+            void* r;
+            {
+                detail::guard g{detail::g_brk_lock};
+                r = sbrk(static_cast<std::intptr_t>(extent));
             }
+
+            if (r == reinterpret_cast<void*>(-1)) {
+                return std::unexpected{error::out_of_memory};
+            }
+
+            const auto raw = reinterpret_cast<std::uintptr_t>(r);
+            const auto aligned = (raw + mask) & ~static_cast<std::uintptr_t>(mask);
+            const auto pad = aligned - raw;
+
+            chunk_type* c = chunk_type::fill(
+                reinterpret_cast<void*>(aligned),
+                len16
+            );
+
+            c->free_flags().store(
+                pack_chunk_flags(f, pad),
+                std::memory_order_relaxed
+            );
+
+            return c;
         }
+
 
         static constexpr void wipe_used(chunk_type* c, const bool pages) {
             std::byte* lo = c->data();
@@ -404,19 +630,28 @@ namespace bump {
             if (has(f, flags::PRIVATE)) wipe_used(c, true);
 
             auto* base = reinterpret_cast<std::byte*>(c);
-            const std::size_t len = chunk_type::header_size + c->capacity().load(std::memory_order_relaxed);
+            const std::size_t len =
+                chunk_type::header_size + c->capacity().load(std::memory_order_relaxed);
+
+            const std::size_t pad = chunk_pad_of(c);
+            const std::size_t extent = len + chunk_alignment - 1;
+
+            auto* raw = base - pad;
+            auto* end = raw + extent;
+
             {
                 detail::guard g{detail::g_brk_lock};
-                if (sbrk(0) == base + len &&
-                    sbrk(-static_cast<std::intptr_t>(len)) != reinterpret_cast<void*>(-1)) {
+                if (sbrk(0) == end &&
+                    sbrk(-static_cast<std::intptr_t>(extent)) != reinterpret_cast<void*>(-1)) {
                     return;
-                }
+                    }
             }
 
             if (!has(f, flags::PRIVATE)) {
                 const std::size_t pg = detail::page_size();
-                std::byte* pl = detail::align_up(base, pg);
-                if (const std::byte* ph = detail::align_down(base + len, pg); pl < ph) {
+                std::byte* pl = detail::align_up(raw, pg);
+
+                if (const std::byte* ph = detail::align_down(end, pg); pl < ph) {
                     madvise(pl, static_cast<std::size_t>(ph - pl), MADV_DONTNEED);
                 }
             }

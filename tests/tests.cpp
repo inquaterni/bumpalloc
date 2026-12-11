@@ -391,6 +391,57 @@ TEST(allocation, allocations_do_not_overlap_and_keep_their_contents) {
     expect_patterns_intact(blocks);
 }
 
+TEST(local_allocator, batches_small_allocations_and_preserves_contents) {
+    bump_allocator a{4096, flags::RETURN};
+    auto local = a.make_local();
+    std::vector<block> blocks;
+    blocks.reserve(2000);
+
+    for (int i = 0; i < 2000; ++i) {
+        constexpr std::size_t len = 24;
+        std::byte* p = B(get(local.allocate(len, 8)));
+        const auto pattern = static_cast<unsigned char>(i);
+        fill(p, len, pattern);
+        blocks.push_back({.p = p, .len = len, .pattern = pattern});
+    }
+
+    expect_disjoint(blocks);
+    expect_patterns_intact(blocks);
+}
+
+TEST(local_allocator, deallocate_rewinds_last_allocation_in_current_buffer) {
+    bump_allocator a{4096, flags::RETURN};
+    auto local = a.make_local();
+    std::byte* p1 = B(get(local.allocate(32, 1)));
+    std::byte* p2 = B(get(local.allocate(64, 1)));
+    local.deallocate(p2, 64);
+    EXPECT_EQ(B(get(local.allocate(64, 1))), p2);
+    EXPECT_EQ(B(get(local.allocate(8, 1))), p2 + 64);
+    EXPECT_NE(p1, p2);
+}
+
+TEST(local_allocator, falls_back_for_large_and_over_aligned_requests) {
+    bump_allocator a{4096, flags::RETURN};
+    auto local = a.make_local();
+
+    std::byte* over_aligned = B(get(local.allocate(32, 64)));
+    EXPECT_TRUE(is_aligned(over_aligned, 64));
+
+    std::byte* large = B(get(local.allocate(4096, 1)));
+    fill(large, 4096, 0xA5);
+    EXPECT_TRUE(all_equal(large, 4096, 0xA5));
+
+    EXPECT_NE(B(get(local.allocate(16, 1))), nullptr);
+}
+
+TEST(local_allocator, custom_buffer_size_is_clamped_to_parent_chunk_capacity) {
+    bump_allocator a{256, flags::RETURN};
+    auto local = a.make_local(1u << 20);
+    EXPECT_LE(local.buffer_size(), 256u - k_header);
+    std::byte* p = B(get(local.allocate(64, 1)));
+    EXPECT_NE(p, nullptr);
+}
+
 TEST(allocation, constructible_with_all_parameter_combinations) {
     bump_allocator a1;
     bump_allocator a2{4096};
@@ -1426,11 +1477,83 @@ bool concurrent(const std::size_t chunk, const int threads, const int iters, con
         120);
 }
 
-TEST(threads, concurrent_small_allocations_default_chunks) { EXPECT_TRUE(concurrent(65536, 8, 5000, false, false)); }
-TEST(threads, concurrent_small_allocations_tiny_chunks_force_contention) { EXPECT_TRUE(concurrent(0, 8, 3000, false, false)); }
-TEST(threads, concurrent_small_and_large_allocations) { EXPECT_TRUE(concurrent(4096, 8, 3000, true, false)); }
-TEST(threads, concurrent_over_aligned_allocations) { EXPECT_TRUE(concurrent(4096, 6, 2500, true, true)); }
-TEST(threads, two_threads_only) { EXPECT_TRUE(concurrent(256, 2, 10000, false, true)); }
+TEST(threads, concurrent_local_allocators_are_disjoint) {
+    EXPECT_TRUE(child_passes([] {
+        bump_allocator a{4096, flags::RETURN};
+        constexpr int kThreads = 8;
+        constexpr int kIters = 1000;
+        std::array<std::vector<block>, kThreads> per;
+        for (auto& v : per) v.reserve(kIters);
+
+        run_threads(kThreads, [&](const int t) {
+            auto local = a.make_local(512);
+            for (int i = 0; i < kIters; ++i) {
+                std::byte* p = B(get(local.allocate(24, 8)));
+                const auto pattern = static_cast<unsigned char>(t * 17 + i);
+                fill(p, 24, pattern);
+                per[t].push_back({.p = p, .len = 24, .pattern = pattern});
+            }
+        });
+
+        std::vector<block> all;
+        all.reserve(kThreads * kIters);
+        for (auto& v : per) all.insert(all.end(), v.begin(), v.end());
+        EXPECT_EQ(all.size(), static_cast<std::size_t>(kThreads * kIters));
+        expect_disjoint(all);
+        expect_patterns_intact(all);
+        return true;
+    }, 120));
+}
+
+TEST(threads, concurrent_local_and_shared_allocations_are_disjoint) {
+    EXPECT_TRUE(child_passes([] {
+        bump_allocator a{4096, flags::RETURN};
+        constexpr int kThreads = 8;
+        constexpr int kIters = 1000;
+        std::array<std::vector<block>, kThreads> per;
+        for (auto& v : per) v.reserve(kIters);
+        std::atomic<int> failures{0};
+
+        run_threads(kThreads, [&](const int t) {
+            auto local = a.make_local(512);
+            for (int i = 0; i < kIters; ++i) {
+                auto r = (t & 1) ? a.allocate(24, 8) : local.allocate(24, 8);
+                if (!r) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                const auto pattern = static_cast<unsigned char>(t * 17 + i);
+                fill(*r, 24, pattern);
+                per[t].push_back({.p = B(*r), .len = 24, .pattern = pattern});
+            }
+        });
+
+        std::vector<block> all;
+        all.reserve(kThreads * kIters);
+        for (auto& v : per) all.insert(all.end(), v.begin(), v.end());
+        EXPECT_EQ(failures.load(), 0);
+        EXPECT_EQ(all.size(), static_cast<std::size_t>(kThreads * kIters));
+        expect_disjoint(all);
+        expect_patterns_intact(all);
+        return true;
+    }, 120));
+}
+
+TEST(threads, concurrent_small_allocations_default_chunks) {
+    EXPECT_TRUE(concurrent(65536, 8, 5000, false, false));
+}
+TEST(threads, concurrent_small_allocations_tiny_chunks_force_contention) {
+    EXPECT_TRUE(concurrent(0, 8, 3000, false, false));
+}
+TEST(threads, concurrent_small_and_large_allocations) {
+    EXPECT_TRUE(concurrent(4096, 8, 3000, true, false));
+}
+TEST(threads, concurrent_over_aligned_allocations) {
+    EXPECT_TRUE(concurrent(4096, 6, 2500, true, true));
+}
+TEST(threads, two_threads_only) {
+    EXPECT_TRUE(concurrent(256, 2, 10000, false, true));
+}
 
 TEST(threads, concurrent_create_and_allocate_as) {
     EXPECT_TRUE(child_passes(
@@ -1557,5 +1680,177 @@ TEST(threads, concurrent_allocation_out_of_adopted_buffer) {
         },
         120));
 }
+
+#include <dlfcn.h>
+
+namespace hook {
+using sbrk_fn = void* (*)(std::intptr_t);
+sbrk_fn real_sbrk() {
+    static const auto fn = reinterpret_cast<sbrk_fn>(dlsym(RTLD_NEXT, "sbrk"));
+    return fn;
+}
+std::atomic<std::intptr_t> foreign_bump{0};
+std::atomic<int> grow_calls{0};
+}  // namespace hook
+
+extern "C" void* sbrk(const std::intptr_t delta) noexcept {
+    if (delta > 0) {
+        if (const std::intptr_t n = hook::foreign_bump.exchange(0)) hook::real_sbrk()(n);
+        hook::grow_calls.fetch_add(1);
+    }
+    return hook::real_sbrk()(delta);
+}
+
+namespace {
+
+using bump::bump_allocator;
+
+std::uintptr_t U(const void* p) { return reinterpret_cast<std::uintptr_t>(p); }
+std::uintptr_t brk_now() { return U(sbrk(0)); }
+constexpr std::uintptr_t kPad = bump_allocator::chunk_alignment - 1;
+
+std::byte* alloc(bump_allocator& a, const std::size_t size, const std::size_t align) {
+    auto r = a.allocate(size, align);
+    if (!r) throw std::runtime_error("allocation failed");
+    return static_cast<std::byte*>(*r);
+}
+
+bool all_equal(const void* p, const std::size_t n, const unsigned char v) {
+    const auto* b = static_cast<const unsigned char*>(p);
+    for (std::size_t i = 0; i < n; ++i)
+        if (b[i] != v) return false;
+    return true;
+}
+
+bool child_passes(const std::function<bool()>& fn, const unsigned timeout_s = 10) {
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        alarm(timeout_s);
+        bool ok = false;
+        try {
+            ok = fn() && !::testing::Test::HasFailure();
+        } catch (...) {
+        }
+        _exit(ok ? 0 : 1);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return false;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+void align_break() {
+    const std::uintptr_t cur = brk_now();
+    if (const std::uintptr_t pad = (16 - cur % 16) % 16; pad != 0) hook::real_sbrk()(static_cast<std::intptr_t>(pad));
+}
+
+TEST(waste, tail_of_previous_chunk_is_reused_once_the_new_chunk_runs_out) {
+    bump_allocator a{1024, bump::flags::RETURN};  // first chunk: 1024 - 32 = 992 bytes capacity
+    std::byte* p1 = alloc(a, 480, 1);              // biggest "small" request for this chunk size
+    std::byte* p2 = alloc(a, 33, 1);               // chunk A now has 992 - 513 = 479 bytes left
+    ASSERT_EQ(p2, p1 + 480);
+    const std::byte* tail_lo = p2 + 33;
+    const std::byte* tail_hi = p1 + 992;
+
+    const std::byte* p3 = alloc(a, 480, 1);  // 480 > 479: does not fit, a new chunk is created
+    ASSERT_TRUE(p3 < p1 || p3 >= tail_hi) << "precondition: the 480-byte block spilled to a new chunk";
+
+    // Keep allocating. The new chunk fills up and further chunks get created, so
+    // there are plenty of chances to hand out those 479 bytes.
+    std::size_t bytes_from_tail = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (const std::byte* p = alloc(a, 64, 1); p >= tail_lo && p < tail_hi) bytes_from_tail += 64;
+    }
+    // Seven 64-byte blocks fit in 479 bytes. The original allocator hands out none of them:
+    // the tail is dead until reset().
+    EXPECT_GE(bytes_from_tail, 7u * 64u) << "the 479-byte tail of the first chunk was abandoned";
+}
+
+TEST(waste, stranded_bytes_across_many_chunks) {
+    // Worst-case pattern for the original: every chunk gets one 480 + one 33, then a 480 that
+    // does not fit. Small 16-byte requests in between could have used the leftovers.
+    bump_allocator a{1024, bump::flags::RETURN};
+    std::size_t requested = 0;
+    std::vector<std::pair<std::byte*, std::size_t>> blocks;
+    for (int i = 0; i < 200; ++i) {
+        for (const std::size_t sz : {std::size_t{480}, std::size_t{33}, std::size_t{16}, std::size_t{16}}) {
+            std::byte* p = alloc(a, sz, 1);
+            std::memset(p, i & 0xFF, sz);
+            blocks.emplace_back(p, sz);
+            requested += sz;
+        }
+    }
+    // Sanity: everything still holds its pattern (the fix must not hand out live memory twice).
+    for (std::size_t k = 0; k < blocks.size(); ++k) {
+        ASSERT_TRUE(all_equal(blocks[k].first, blocks[k].second, static_cast<unsigned char>((k / 4) & 0xFF)))
+            << "block " << k << " corrupted";
+    }
+    SUCCEED() << "requested " << requested << " bytes";
+}
+
+TEST(sbrk_race, foreign_break_move_between_sbrk_calls_does_not_leak_regular_chunk) {
+    hook::real_sbrk();  // resolve dlsym outside the child's measured window
+    EXPECT_TRUE(child_passes([] {
+        align_break();
+        const std::uintptr_t before = brk_now();
+        {
+            bump_allocator a{1024, bump::flags::RETURN};
+            hook::grow_calls = 0;
+            hook::foreign_bump = 1;  // someone else takes 1 byte between our sbrk(0) and sbrk(n)
+            std::byte* p = alloc(a, 400, 1);
+            std::memset(p, 0x5A, 400);
+            EXPECT_EQ(hook::grow_calls.load(), 1)
+                << "allocator called sbrk(+n) " << hook::grow_calls.load()
+                << " times for ONE chunk: the first region was thrown away";
+        }
+        // The foreign byte stays (it is not ours). Our chunk must be fully returned.
+        const std::uintptr_t after = brk_now();
+        EXPECT_LE(after, before + 1 + kPad) << "leaked " << (after - before - 1) << " bytes of program break";
+        return true;
+    }));
+}
+
+TEST(sbrk_race, foreign_break_move_between_sbrk_calls_does_not_leak_large_chunk) {
+    hook::real_sbrk();
+    EXPECT_TRUE(child_passes([] {
+        align_break();
+        const std::uintptr_t before = brk_now();
+        {
+            bump_allocator a{1024, bump::flags::RETURN};
+            hook::grow_calls = 0;
+            hook::foreign_bump = 1;
+            constexpr std::size_t n = 5000;  // large path; 5000 + 32 is not a multiple of 16
+            std::byte* p = alloc(a, n, 1);
+            std::memset(p, 0x5A, n);  // the whole request must be usable
+            EXPECT_TRUE(all_equal(p, n, 0x5A));
+            EXPECT_EQ(hook::grow_calls.load(), 1);
+        }
+        const std::uintptr_t after = brk_now();
+        EXPECT_LE(after, before + 1 + kPad) << "leaked " << (after - before - 1) << " bytes of program break";
+        return true;
+    }));
+}
+
+TEST(sbrk_race, chunk_from_a_shifted_region_is_still_usable_up_to_the_large_threshold) {
+    hook::real_sbrk();
+    EXPECT_TRUE(child_passes([] {
+        align_break();
+        bump_allocator a{1024, bump::flags::RETURN};
+        hook::foreign_bump = 1;
+        // 480 + 32 header = 512 = exactly half the chunk: the biggest request that takes the
+        // small path. It must fit in the fresh chunk even if that chunk lost up to 15 bytes.
+        std::byte* p = alloc(a, 480, 1);
+        std::memset(p, 0x11, 480);
+        std::byte* q = alloc(a, 480, 1);
+        std::memset(q, 0x22, 480);
+        EXPECT_TRUE(all_equal(p, 480, 0x11));
+        EXPECT_TRUE(all_equal(q, 480, 0x22));
+        return true;
+    }));
+}
+
+}  // namespace
 
 }  // namespace
