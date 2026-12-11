@@ -1,0 +1,220 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "debug-asan",
+      "displayName": "Debug + ASan/LSan/UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUMP_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "relwithdebinfo-asan",
+      "displayName": "RelWithDebInfo + ASan/LSan/UBSan (Fast)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "RelWithDebInfo + ThreadSanitizer",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "thread"
+      }
+    },
+    {
+      "name": "msan-clang",
+      "displayName": "RelWithDebInfo + MemorySanitizer (Clang)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "memory"
+      }
+    },
+    {
+      "name": "ubsan-strict",
+      "displayName": "Debug + Strict UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUMP_SANITIZE": "all_ubsan"
+      }
+    },
+    {
+      "name": "cfi-clang",
+      "displayName": "RelWithDebInfo + CFI (Clang)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "cfi"
+      }
+    },
+    {
+      "name": "safestack-clang",
+      "displayName": "RelWithDebInfo + SafeStack (Clang)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "safestack"
+      }
+    },
+    {
+      "name": "hwasan",
+      "displayName": "RelWithDebInfo + HWASan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "hwaddress"
+      }
+    },
+    {
+      "name": "lsan",
+      "displayName": "RelWithDebInfo + LeakSanitizer Only",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "leak"
+      }
+    },
+    {
+      "name": "release-clean",
+      "displayName": "Release (No Sanitizers)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUMP_SANITIZE": "none"
+      }
+    },
+    {
+      "name": "valgrind-clean",
+      "displayName": "RelWithDebInfo (No Sanitizers - Valgrind)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUMP_SANITIZE": "none"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug-asan", "configurePreset": "debug-asan" },
+    { "name": "relwithdebinfo-asan", "configurePreset": "relwithdebinfo-asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "msan-clang", "configurePreset": "msan-clang" },
+    { "name": "ubsan-strict", "configurePreset": "ubsan-strict" },
+    { "name": "cfi-clang", "configurePreset": "cfi-clang" },
+    { "name": "safestack-clang", "configurePreset": "safestack-clang" },
+    { "name": "hwasan", "configurePreset": "hwasan" },
+    { "name": "lsan", "configurePreset": "lsan" },
+    { "name": "release-clean", "configurePreset": "release-clean" },
+    { "name": "valgrind-clean", "configurePreset": "valgrind-clean" }
+  ],
+  "testPresets": [
+    {
+      "name": "base-test",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan",
+      "inherits": "base-test",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "relwithdebinfo-asan",
+      "configurePreset": "relwithdebinfo-asan",
+      "inherits": "base-test",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "inherits": "base-test",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      }
+    },
+    {
+      "name": "msan-clang",
+      "configurePreset": "msan-clang",
+      "inherits": "base-test",
+      "environment": {
+        "MSAN_OPTIONS": "halt_on_error=1:print_stats=1"
+      }
+    },
+    {
+      "name": "ubsan-strict",
+      "configurePreset": "ubsan-strict",
+      "inherits": "base-test",
+      "environment": {
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "cfi-clang",
+      "configurePreset": "cfi-clang",
+      "inherits": "base-test",
+      "environment": {
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "safestack-clang",
+      "configurePreset": "safestack-clang",
+      "inherits": "base-test"
+    },
+    {
+      "name": "hwasan",
+      "configurePreset": "hwasan",
+      "inherits": "base-test"
+    },
+    {
+      "name": "lsan",
+      "configurePreset": "lsan",
+      "inherits": "base-test",
+      "environment": {
+        "LSAN_OPTIONS": "print_suppressions=0"
+      }
+    },
+    {
+      "name": "release-clean",
+      "configurePreset": "release-clean",
+      "inherits": "base-test"
+    },
+    {
+      "name": "valgrind-clean",
+      "configurePreset": "valgrind-clean",
+      "inherits": "base-test"
+    }
+  ]
+}
